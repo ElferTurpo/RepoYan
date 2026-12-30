@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Un ramo de margaritas</title>
+<meta name="description" content="Un ramo de margaritas dibujado con letras. Tócalo.">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌼</text></svg>">
+<!-- Inspirado en "daisies.py" de @ascthitics. Código propio, sin librerías. -->
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:#000;overflow:hidden}
+body{color:#c9ced6;font:14px/1.5 ui-monospace,"Cascadia Mono",Consolas,Menlo,monospace}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;inset:auto 0 0;padding:0 20px calc(20px + env(safe-area-inset-bottom));text-align:center;pointer-events:none;text-shadow:0 0 8px #000,0 0 3px #000}
+#frase{font-size:clamp(24px,7vw,38px);line-height:1.2;color:#fff;min-height:1.2em;text-wrap:balance}
+#frase.no{color:#93b9e6}#frase.fin{color:#ffd54a}
+#estado{margin-top:6px;color:#8d95a1;min-height:1.5em}
+#otra{pointer-events:auto;margin-top:8px;min-height:44px;padding:0 18px;border:1px solid #59616d;border-radius:4px;background:#000;color:#e8ebf0;font:inherit;cursor:pointer;visibility:hidden}
+#otra:hover{border-color:#ffd54a}#otra:focus-visible{outline:2px solid #ffd54a;outline-offset:2px}
+#para{position:fixed;top:calc(18px + env(safe-area-inset-top));left:20px;right:20px;text-align:center;color:#c9ced6;pointer-events:none;overflow-wrap:anywhere;text-shadow:0 0 6px #000}
+@media(orientation:landscape){#para{text-align:left}}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="Ramo de margaritas en papel azul con un lazo dorado, dibujado con letras"></canvas>
+<audio id="musica" loop preload="auto"></audio>
+<div id="para"></div>
+<div id="hud"><div id="frase" aria-live="polite"></div><div id="estado"></div><button id="otra">otra vez</button></div>
+<script>
+// ───────────────────────── PERSONALIZA AQUÍ ─────────────────────────
+const CONFIG = {
+  para: '',                    // nombre; también sirve el link con ?para=Nombre
+  letras: 'TE QUIERO ',        // las letras con las que se dibuja el ramo
+  final: 'sí, te quiero',      // mensaje del final
+  musica: 'sonic.mp3',         // suena con el primer toque ('' = sin música)
+};
+// ─────────────────────────────────────────────────────────────────────
+const Q = new URLSearchParams(location.search), $ = id => document.getElementById(id);
+const nombre = (Q.get('para') || CONFIG.para).slice(0, 40);
+if (nombre) $('para').textContent = 'para ' + nombre;
+
+const {sin, cos, PI, min, max, abs, sqrt, floor, hypot, random} = Math, TAU = PI * 2;
+const clamp = (x, a = 0, b = 1) => min(b, max(a, x)), mix = (a, b, k) => a + (b - a) * k;
+const smooth = x => (x = clamp(x), x * x * (3 - 2 * x));
+const pop = x => (x = clamp(x), x >= 1 ? 1 : 1 + 2.7 * (x - 1) ** 3 + 1.7 * (x - 1) ** 2);
+const sub = (a, b) => a.map((v, i) => v - b[i]);
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm = a => { const l = hypot(...a) || 1; return a.map(v => v / l); };
+
+// matrices 4x4 por columnas
+const mul = (a, b) => { const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o; };
+const T = (x, y, z) => [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1];
+const S = s => [s,0,0,0, 0,s,0,0, 0,0,s,0, 0,0,0,1];
+const RX = a => [1,0,0,0, 0,cos(a),sin(a),0, 0,-sin(a),cos(a),0, 0,0,0,1];
+const RY = a => [cos(a),0,-sin(a),0, 0,1,0,0, sin(a),0,cos(a),0, 0,0,0,1];
+const RZ = a => [cos(a),sin(a),0,0, -sin(a),cos(a),0,0, 0,0,1,0, 0,0,0,1];
+const I = S(1), chain = (...m) => m.reduce(mul);
+const facing = (p, n) => { const z = norm(n), x = norm(cross([0,1,0], z)), y = cross(z, x);
+  return [...x,0, ...y,0, ...z,0, ...p,1]; };
+const around = (p, m) => chain(T(...p), m, T(-p[0], -p[1], -p[2]));
+
+const gl = $('c').getContext('webgl2', {antialias: false, alpha: false});
+if (!gl) { $('frase').textContent = CONFIG.final; $('estado').textContent = 'Abre el link en Chrome o Safari actualizado para ver el ramo.'; }
+else start();
+
+function start() {
+// ───────────── mallas: f(u,v) → posición, color(u,v) → rgb
+const meshes = [];
+function patch(nu, nv, f, color, cap = 1) {
+  const d = [], idx = [], e = 1e-3;
+  for (let i = 0; i <= nu; i++) for (let j = 0; j <= nv; j++) {
+    const u = i / nu, v = j / nv, a = clamp(u, e, 1 - e), b = clamp(v, e, 1 - e);
+    const n = norm(cross(sub(f(a+e, b), f(a-e, b)), sub(f(a, b+e), f(a, b-e))));
+    d.push(...f(u, v), ...n, ...color(u, v));
+    if (i < nu && j < nv) { const k = i*(nv+1)+j; idx.push(k, k+1, k+nv+1, k+1, k+nv+2, k+nv+1); }
+  }
+  const m = {n: idx.length, cap, count: 0, data: new Float32Array(cap * 18), vao: gl.createVertexArray(), buf: gl.createBuffer()};
+  gl.bindVertexArray(m.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d), gl.STATIC_DRAW);
+  for (let i = 0; i < 3; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 36, i*12); }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, m.buf);
+  gl.bufferData(gl.ARRAY_BUFFER, m.data.byteLength, gl.DYNAMIC_DRAW);
+  for (let i = 0; i < 5; i++) { gl.enableVertexAttribArray(3+i);
+    gl.vertexAttribPointer(3+i, i < 4 ? 4 : 2, gl.FLOAT, false, 72, i*16); gl.vertexAttribDivisor(3+i, 1); }
+  gl.bindVertexArray(null);
+  meshes.push(m); return m;
+}
+// luz: 1 = destacado (no se apaga en el acercamiento); brillo: emisión / especular
+function put(m, M, luz = 0, brillo = 0) {
+  if (m.count >= m.cap) return;
+  m.data.set(M, m.count * 18); m.data[m.count*18+16] = luz; m.data[m.count*18+17] = brillo; m.count++;
+}
+const ball = (rx, ry, rz) => (u, v) => { const a = u*TAU, b = v*PI; return [rx*sin(b)*cos(a), ry*cos(b), rz*sin(b)*sin(a)]; };
+const tube = (path, r) => (u, v) => { const p = path(v), d = norm(sub(path(min(1, v+.01)), path(max(0, v-.01))));
+  const x = norm(cross(d, [0,0,1])), z = cross(x, d), a = u*TAU;
+  return p.map((q, i) => q + r * (x[i]*cos(a) + z[i]*sin(a))); };
+const VERDE = [.10,.36,.12];
+
+// margarita (radio 1, mira hacia +z)
+const NP = 15, ND = 15;
+const petal = patch(12, 6, (s, q) => { const w = q*2-1;
+  const h = .142 * (.5 + .5*smooth(s*1.7)) * sqrt(max(0, 1 - s**7));
+  return [.2 + .8*s, w*h, .13*sin(PI*s) - .17*s*s + .035*w*w]; },
+  (s, q) => { const k = smooth(s*1.7), g = 1.12 - .5*abs(q*2-1)**3; return [mix(.45,.98,k)*g, mix(.52,.98,k)*g, mix(.62,.97,k)*g]; }, 560);
+const dome = patch(30, 14, (u, v) => { const a = u*TAU, r = .31*sin(v*PI*.5), b = .014*sin(a*11+v*9)*sin(v*22);
+  return [r*cos(a), r*sin(a), .02 + .17*cos(v*PI*.5) + b]; },
+  (u, v) => { const k = .5+.5*sin(u*TAU*11+v*9)*sin(v*22); return [1, mix(.56,.82,k)*mix(1,.8,v**4), .04]; }, ND);
+
+const back = patch(20, 2, (u, v) => [.9*v*cos(u*TAU), .9*v*sin(u*TAU), -.2 - .06*v], () => [.05,.10,.09], ND);
+const pos = [[-.2,.6],[.2,.6],[-.56,.44],[-.36,.27],[0,.36],[.36,.32],[.62,.42],[.66,.05],[-.68,.1],[-.42,-.1],[-.1,.0],[.45,-.22],[-.16,-.33],[-.02,.8],[.23,-.02]];
+const HERO = ND - 1, TIE = -.81;
+const daisies = pos.map(([x, y], k) => {
+  const z = .52 - .62*(x*x + (y-.05)**2) + (k === HERO ? .09 : .025*(k%3));
+  const n = [x*.95, (y-.02)*.95 + .1, 1], p = [x, y, z], r = k === HERO ? .235 : .208 + .008*(k%3);
+  const nn = norm(n), end = p.map((v, i) => v - nn[i]*.02), side = (k%5-2)*.022;
+  const path = t => { if (t < .15) return [mix(-x*.16+side, side, t/.15), mix(TIE-.34, TIE, t/.15), 0];
+    const q = (t-.15)/.85, c = [x*.35, y*.3-.3, z*.02];
+    return [side, TIE, 0].map((s, i) => (1-q)**2*s + 2*q*(1-q)*c[i] + q*q*end[i]); };
+  return {p, r, M: chain(facing(p, n), RZ(k*1.7), S(r)), roll: k*1.7,
+    stem: patch(7, 22, tube(path, .017), () => VERDE)};
+});
+
+// papel: cono abierto, bajo al frente y alto atrás
+const rim = a => { const b = abs(a), up = smooth((b-.1)/1.9);
+  return mix(.47, 1.27, up) + .2*Math.exp(-(((b-2.25)/.42)**2)) - .1*smooth((b-2.6)/.5) + .015*sin(a*9); };
+const paper = (dr, dh) => (u, v) => { const a = (u*2-1)*PI, h = (rim(a) + dh*smooth(abs(a)/1.2)) * v;
+  const r = .055 + dr*v + h*.68 + .02*sin(a*13)*v + .1*v**6*smooth(abs(a)-.9);
+  return [r*sin(a), TIE + h, r*cos(a)*mix(.5, .72, smooth(cos(a)))]; };
+const blue = patch(110, 18, paper(.02, 0), (u, v) => { const k = 1 - .12*sin(u*TAU*13)**2; return [.52*k,.84*k,1.15*k]; });
+const white = patch(110, 18, paper(-.015, .06), (u, v) => { const k = mix(.4, .84, v) * (1 - .14*sin(u*TAU*6.5)**2); return [k*.96, k*.98, k*1.04]; });
+const skirt = patch(40, 4, (u, v) => { const a = u*TAU, r = .055+.09*v; return [r*sin(a), TIE-.2*v-.03*v*sin(a*5), r*cos(a)*.6]; }, () => [.22,.46,.78]);
+
+// lazo dorado
+const ORO = [.95,.68,.10];
+const lobe = patch(28, 18, (u, v) => { const [x, y, z] = ball(1,1,1)(u, v), k = .3 + .8*smooth((x+1)*.62);
+  return [.215 + .215*x, y*.145*k + .02*sin(x*4), z*.11*k]; }, u => ORO, 2);
+const knot = patch(14, 10, ball(.055,.062,.06), () => ORO);
+const tail = patch(8, 26, (u, v) => { const w = u*2-1, L = .6 - .09*(1-abs(w))*smooth((v-.6)/.4);
+  return [.04 + .11*v + .03*sin(v*5) + w*(.045+.034*v), -L*v, .03*sin(v*8) + .012*w]; }, () => ORO, 2);
+
+// hojas y capullos
+const leaf = patch(12, 6, (s, q) => { const w = q*2-1; return [s, w*.19*sin(PI*s**.8), .16*sin(PI*s)+.1*abs(w)-.12*s*s]; },
+  (s, q) => { const k = abs(q-.5) < .12 ? 1.4 : 1; return [.10*k,.38*k,.13*k]; }, 12);
+const leaves = [[-.62,-.1,.1,2.9,.27],[-.5,-.22,.2,3.5,.24],[.66,-.1,.12,.2,.27],[.08,-.3,.3,4.9,.24],[.28,-.3,.36,5.1,.24],[.02,-.36,.36,4.0,.2],[-.3,-.24,.36,4.2,.22],[.72,.2,0,.7,.24],[-.7,.1,.05,2.2,.24],[.5,-.24,.24,5.6,.24]];
+const bud = patch(14, 10, (u, v) => { const p = ball(.055,.085,.055)(u, v); p[1] += .07; return p; }, () => [.95,.95,.93], 6);
+const calyx = patch(14, 8, (u, v) => { const a = u*TAU, r = .02+.045*sin(v*1.9); return [r*cos(a), .1*v-.02+.012*sin(a*5)*v, r*sin(a)]; }, () => [.13,.44,.14], 6);
+const twig = patch(7, 10, tube(v => [.05*sin(v*2), -.42*v, -.1*v], .013), () => VERDE, 6);
+const buds = [[.97,.32,.05,-.75],[-.77,.0,.18,.45],[-.36,.8,-.05,.25],[.77,.3,.1,-.5],[.4,.78,-.05,-.3]];
+const spark = patch(6, 4, ball(1,1,1), () => [1,.85,.2], 24);
+
+// ───────────── shaders
+const prog = (v, f) => { const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, v], [gl.FRAGMENT_SHADER, f]]) { const o = gl.createShader(t);
+    gl.shaderSource(o, '#version 300 es\nprecision highp float;precision highp sampler2D;\n' + s); gl.compileShader(o);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(o)); gl.attachShader(p, o); }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+  const u = {}; for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i--;) { const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n); }
+  return {p, u}; };
+const scene = prog(`layout(location=0) in vec3 P;layout(location=1) in vec3 N;layout(location=2) in vec3 C;layout(location=3) in mat4 M;layout(location=7) in vec2 E;
+uniform mat4 V,J;out vec3 n,c,q;out vec2 e;void main(){vec4 w=V*M*vec4(P,1);q=w.xyz;n=mat3(V)*mat3(M)*N;c=C;e=E;gl_Position=J*w;}`,
+`in vec3 n,c,q;in vec2 e;uniform float dim;out vec4 o;void main(){vec3 v=normalize(-q),m=normalize(n);if(dot(m,v)<0.)m=-m;
+vec3 L=normalize(vec3(-.45,.75,.6));float d=max(dot(m,L),0.),s=pow(max(dot(m,normalize(L+v)),0.),26.);
+vec3 a=mix(vec3(.33,.35,.40),vec3(.46,.49,.56),m.y*.5+.5);vec3 k=c*(a+d*.9)+s*c*max(e.y,0.)*1.1;if(e.y<0.)k=c;
+o=vec4(k*mix(dim,1.,e.x),1);}`);
+const post = prog(`void main(){vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(p,0,1);}`,
+`uniform sampler2D A,D,G;uniform vec2 cell,grid,res;uniform float len,far;out vec4 o;
+float z(ivec2 p){p=clamp(p,ivec2(0),ivec2(grid)*2-1);float d=texelFetch(D,p,0).r;return .5*far/(far-d*(far-.5));}
+void main(){vec2 f=gl_FragCoord.xy/cell;ivec2 g=ivec2(f),t=g*2;vec3 c=vec3(0);
+for(int i=0;i<4;i++)c+=texelFetch(A,t+ivec2(i&1,i>>1),0).rgb;c*=.25;
+float z0=z(t),ao=0.;for(int i=0;i<16;i++){float a=float(i)*2.4,r=(1.5+float(i)*.62)*max(1.,grid.y/150.);
+float h=z0-z(t+ivec2(cos(a)*r*1.5,sin(a)*r));ao+=smoothstep(.012,.10,h)*(1.-smoothstep(.35,.9,h));}
+c*=1.-.8*pow(ao/16.,.8);
+vec2 k=fract(f);float row=grid.y-1.-float(g.y);float ch=mod(float(g.x)+row*7.,len);
+float ink=texture(G,vec2((ch+k.x)/len,1.-k.y)).r;
+vec3 col=pow(c,vec3(.86))*mix(.80,1.14,ink);
+vec2 uv=gl_FragCoord.xy/res;vec3 b=textureLod(A,uv,3.).rgb*.10+textureLod(A,uv,4.5).rgb*.09;
+o=vec4(col+b,1);}`);
+
+// ───────────── tamaño, rejilla y atlas de letras
+const W = {}; let col, dep, atlas;
+const fbo = gl.createFramebuffer(), letras = [...(CONFIG.letras || 'TE QUIERO ')];
+const tex = (filter, wrap = gl.CLAMP_TO_EDGE) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter === gl.NEAREST ? filter : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap); return t; };
+function resize() {
+  const dpr = min(devicePixelRatio || 1, 3), w = max(1, Math.round(innerWidth*dpr)), h = max(1, Math.round(innerHeight*dpr));
+  if (W.w === w && W.h === h) return;
+  const ch = max(5, Math.round(min(h/210, w/130))), cw = max(3, Math.round(ch*.62));
+  Object.assign(W, {w, h, cw, ch, gx: Math.ceil(w/cw), gy: Math.ceil(h/ch)});
+  $('c').width = w; $('c').height = h;
+  [col, dep, atlas].forEach(t => t && gl.deleteTexture(t));
+  col = tex(gl.LINEAR_MIPMAP_LINEAR); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W.gx*2, W.gy*2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  dep = tex(gl.NEAREST); gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, W.gx*2, W.gy*2, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, col, 0);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, dep, 0);
+  const a = document.createElement('canvas'); a.width = cw*letras.length; a.height = ch; const x = a.getContext('2d');
+  x.fillStyle = '#fff'; x.font = `bold ${ch}px Consolas,Menlo,monospace`; x.textAlign = 'center'; x.textBaseline = 'middle';
+  letras.forEach((l, i) => x.fillText(l, (i+.5)*cw, ch*.54, cw));
+  atlas = tex(gl.NEAREST); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a);
+}
+
+// ───────────── historia
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const T0 = .9, GAP = .2, FLY = .62, FULL = T0 + ND*GAP + FLY, NEAR = FULL + 2.2;
+let t, zoom, fase, gone, grow, free, sparks, wait, tEnd, drizzle, touched, yaw = 0, pitch = 0, aimX = 0, aimY = 0;
+function reset() {
+  t = calm ? FULL : 0; zoom = 0; fase = 'ramo'; gone = []; grow = 0; free = []; sparks = 0; wait = 3; tEnd = 0; drizzle = 0; touched = false;
+  $('otra').style.visibility = 'hidden'; say('');
+}
+const say = (s, c = '') => { if ($('frase').textContent !== s) $('frase').textContent = s; $('frase').className = c; };
+const petalM = (j, s = 1) => chain(RZ(j/NP*TAU), RY(j%2 ? .2 : -.06), T(0, .03*sin(j*2.4), j%2 ? -.07 : 0), S(s*(.96+.05*sin(j*2.4))));
+const heroM = () => daisies[HERO].M;
+function pluck(j) {
+  if (fase !== 'deshojar' || gone.includes(j) || gone.length === NP) return;
+  gone.push(j);
+  const a = daisies[HERO].roll + j/NP*TAU;
+  free.push({M: mul(heroM(), petalM(j)), p: [0,0,0], v: [cos(a)*.55 + random()*.2-.1, sin(a)*.4+.45, .5], w: [random()*3-1.5, random()*3-1.5, random()*4-2], a: 0, luz: 1});
+  const si = gone.length % 2 === 1;
+  say(si ? 'me quiere' : 'no me quiere', si ? '' : 'no');
+  if (gone.length === NP) { fase = 'volver'; tEnd = t; }
+}
+const nextPetal = () => { for (let j = NP-1; j >= 0; j--) if (!gone.includes(j)) return j; };
+
+function step(dt) {
+  t += dt;
+  if (fase === 'ramo' && t > FULL && t < NEAR) say('toca el ramo');
+  if (fase === 'ramo' && t > NEAR) { fase = 'acercar'; }
+  if (fase === 'acercar' && zoom > .97) { fase = 'deshojar'; say('toca un pétalo'); }
+  zoom += ((fase === 'ramo' || fase === 'fin' ? 0 : 1) - zoom) * (1 - Math.exp(-dt*3));
+  if (fase === 'deshojar' && (wait -= dt) < 0) { pluck(nextPetal()); wait = touched ? 5 : max(.3, .85 - gone.length*.05); }
+  if (fase === 'volver') { const q = t - tEnd; sparks = clamp((q-.5)/1.3); grow = q - 1;
+    if (q > 3) { fase = 'fin'; gone = []; sparks = 0; say(CONFIG.final, 'fin'); $('otra').style.visibility = 'visible'; } }
+  if (fase === 'fin' && (drizzle -= dt) < 0 && free.length < (calm ? 0 : 26)) { drizzle = .3;
+    free.push({M: S(.13), p: [random()*2.6-1.3, 1.25, random()*1.1-.3], v: [0,-.1,0], w: [random()*2-1, random()*2-1, random()*2-1], a: random()*6, luz: 0}); }
+  for (const f of free) { f.a += dt; f.v[1] = max(-.42, f.v[1] - 1.1*dt); f.v[0] *= 1-dt; f.v[2] *= 1-dt*1.5;
+    f.p[0] += (f.v[0] + .16*sin(f.a*2.3+f.w[0]*5))*dt; f.p[1] += f.v[1]*dt; f.p[2] += f.v[2]*dt; }
+  free = free.filter(f => f.p[1] > -2.3);
+  yaw += (aimX*.3 + .07*sin(t*.6) - yaw) * min(1, dt*4); pitch += (aimY*.16 - pitch) * min(1, dt*4);
+}
+
+let view, proj, FAR = 14;
+function draw() {
+  resize(); for (const m of meshes) m.count = 0;
+  const open = pop(t/.8), tied = pop((t-.45)/.5), grown = k => pop((t - FULL + .5 - k*.07)/.5);
+  const base = chain(T(0,TIE,0), S(max(.001, open)), T(0,-TIE,0));
+  put(blue, base); put(white, base); put(skirt, base);
+  let landed = 0;
+  daisies.forEach((d, k) => {
+    const q = clamp((t - T0 - k*GAP)/FLY); if (q <= 0) return; if (q >= 1) landed++;
+    const e = 1 - (1-q)**3, r = 1 - e, s = k%2 ? 1 : -1, sway = .035*sin(t*1.5+k*1.9), hop = q >= 1 ? 0 : .3*sin(PI*q);
+    const toss = chain(T(s*1.7*r, .5*r+hop, 1.0*r), around(d.p, mul(RZ(s*2.6*r), RX(1.5*r)))), h = k === HERO ? 1 : 0;
+    const head = chain(toss, around(d.p, mul(RX(sway*.6), RY(sway))), d.M);
+    if (h) d.now = head;
+    put(d.stem, toss); put(dome, head, h, .25); if (!(h && gone.length)) put(back, head, h);
+    for (let j = 0; j < NP; j++) { let sc = 1;
+      if (h && gone.includes(j)) { sc = fase === 'volver' ? pop((grow - j*.045)/.5) : 0; if (sc <= .01) continue; }
+      put(petal, mul(head, petalM(j, sc)), h); }
+  });
+  leaves.forEach(([x,y,z,a,s], k) => { const g = grown(k%5); if (g > .01) put(leaf, chain(T(x,y,z), RZ(a+.04*sin(t+k)), RX(.4), S(s*g)), 0, .2); });
+  buds.forEach(([x,y,z,a], k) => { const g = grown(k); if (g <= .01) return;
+    const M = chain(T(x,y,z), RZ(a+.05*sin(t*1.2+k)), S(g)); put(bud, M); put(calyx, M); put(twig, M); });
+  if (tied > .01) { const B = chain(T(0,TIE,.17), S(tied));
+    put(lobe, chain(B, RZ(.42)), 0, 1); put(lobe, chain(B, RY(PI), RZ(.42)), 0, 1); put(knot, mul(B, T(0,0,.05)), 0, 1);
+    const w = .05*sin(t*1.7); put(tail, chain(B, RZ(w)), 0, 1); put(tail, chain(B, RY(PI), RZ(-w*.8+.04)), 0, 1); }
+  for (const f of free) { const c = [f.M[12], f.M[13], f.M[14]];
+    put(petal, chain(T(...f.p), around(c, chain(RX(f.w[0]*f.a), RY(f.w[1]*f.a), RZ(f.w[2]*f.a))), f.M), f.luz); }
+  if (sparks > 0 && sparks < 1) for (let i = 0; i < 16; i++) { const a = i/16*TAU, r = .1 + .5*(1-(1-sparks)**2), p = daisies[HERO].p;
+    put(spark, chain(T(p[0]+r*cos(a), p[1]+r*sin(a), p[2]+.25), S(.02*(1-sparks)+.002)), 1, -1); }
+
+  const tan = .268, asp = W.w/W.h, H = daisies[HERO].p, z = smooth(zoom);
+  const far = max(2.5/max(.45, .95 - 150/innerHeight), 2.35/asp), near = max(1.2, .82/asp), vh = mix(far, near, z), D = vh/(2*tan);
+  const tx = H[0]*z, ty = mix(-.32 - far*70/innerHeight, H[1] - near*.07, z), tz = H[2]*z;
+  view = chain(T(0,0,-D), RX(pitch), RY(yaw*mix(1,.5,z)), T(-tx,-ty,-tz));
+  const n = .5; proj = [1/(tan*asp),0,0,0, 0,1/tan,0,0, 0,0,-(FAR+n)/(FAR-n),-1, 0,0,-2*FAR*n/(FAR-n),0];
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, W.gx*2, W.gy*2);
+  gl.enable(gl.DEPTH_TEST); gl.clearColor(0,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(scene.p); gl.uniformMatrix4fv(scene.u.V, false, view); gl.uniformMatrix4fv(scene.u.J, false, proj); gl.uniform1f(scene.u.dim, mix(1, .42, z));
+  for (const m of meshes) if (m.count) { gl.bindVertexArray(m.vao); gl.bindBuffer(gl.ARRAY_BUFFER, m.buf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, m.data, 0, m.count*18); gl.drawElementsInstanced(gl.TRIANGLES, m.n, gl.UNSIGNED_SHORT, 0, m.count); }
+  gl.bindVertexArray(null); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W.w, W.h); gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(post.p);
+  [[col,'A'],[dep,'D'],[atlas,'G']].forEach(([x, u], i) => { gl.activeTexture(gl.TEXTURE0+i); gl.bindTexture(gl.TEXTURE_2D, x); gl.uniform1i(post.u[u], i); });
+  gl.activeTexture(gl.TEXTURE0); gl.generateMipmap(gl.TEXTURE_2D);
+  gl.uniform2f(post.u.cell, W.cw, W.ch); gl.uniform2f(post.u.grid, W.gx, W.gy); gl.uniform2f(post.u.res, W.w, W.h);
+  gl.uniform1f(post.u.len, letras.length); gl.uniform1f(post.u.far, FAR); gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  const est = fase === 'deshojar' || fase === 'volver' ? `pétalos ${fase === 'volver' && grow > 0 ? min(NP, floor(grow/.045)) : NP - gone.length}`
+    : fase === 'fin' ? '' : landed < ND ? `margaritas ${landed}/${ND}` : 'en flor';
+  if ($('estado').textContent !== est) $('estado').textContent = est;
+}
+
+// ───────────── tocar: arranca el pétalo más cercano al dedo
+function screen(p) { const M = mul(proj, view), c = i => M[i]*p[0] + M[4+i]*p[1] + M[8+i]*p[2] + M[12+i], w = c(3);
+  return [(c(0)/w*.5+.5)*innerWidth, (.5-c(1)/w*.5)*innerHeight]; }
+const C = $('c');
+C.addEventListener('pointermove', e => { aimX = e.clientX/innerWidth*2-1; aimY = e.clientY/innerHeight*2-1; });
+C.addEventListener('pointerdown', e => {
+  if (fase === 'ramo' && t > FULL) { t = max(t, NEAR); return; }
+  if (fase !== 'deshojar') return;
+  let best = 1e9, j0;
+  for (let j = 0; j < NP; j++) if (!gone.includes(j)) { const m = mul(daisies[HERO].now, petalM(j)), s = screen([0,1,2].map(i => m[i]*.7 + m[12+i]));
+    const d = hypot(s[0]-e.clientX, s[1]-e.clientY); if (d < best) { best = d; j0 = j; } }
+  touched = true; wait = 5; pluck(j0);
+});
+addEventListener('keydown', e => { if (e.code === 'Space' && e.target.tagName !== 'BUTTON') { e.preventDefault();
+  if (fase === 'ramo' && t > FULL) t = max(t, NEAR); else if (fase === 'deshojar') { touched = true; wait = 5; pluck(nextPetal()); } } });
+$('otra').onclick = reset;
+
+// ───────────── música: empieza con el primer toque, sin botón
+// (en celular el permiso llega al levantar el dedo; por eso se escuchan varios eventos)
+if (CONFIG.musica) {
+  const A = $('musica'), ev = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']; let on = false;
+  A.src = CONFIG.musica;
+  const tocar = () => A.play().then(() => { on = true; ev.forEach(e => removeEventListener(e, tocar)); }, () => {});
+  ev.forEach(e => addEventListener(e, tocar));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) A.pause(); else if (on) A.play().catch(() => {}); });
+}
+
+reset();
+if (Q.has('t')) { for (let i = 0; i < +Q.get('t')*60; i++) step(1/60); draw(); } // ?t=6 congela un instante (para pruebas)
+else { let last = performance.now();
+  requestAnimationFrame(function loop(n) { step(clamp((n-last)/1000, 0, .05)); last = n; draw(); requestAnimationFrame(loop); }); }
+}
+</script>
+</body>
+</html>
